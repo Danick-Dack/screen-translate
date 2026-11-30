@@ -1,5 +1,6 @@
 package com.sltr.screentr
 
+import android.animation.ValueAnimator
 import android.app.*
 import android.content.Context
 import android.content.Intent
@@ -24,14 +25,18 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 
-class Item(val r: Rect, var text: String = "", val bg: Int, val lang: String, val src: String)
+/** Один абзац: прямоугольники исходных строк (их закрасим фоном), общий бокс, цвета. */
+class Item(val lines: List<Rect>, val box: Rect, val lang: String, val src: String,
+           val bgs: IntArray, val fg: Int, var text: String = "")
 
 class TrService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var btn: TextView
     private lateinit var bp: WindowManager.LayoutParams
     private var overlay: View? = null
+    private var shownAt = 0L
     private var busy = false
+    private var ready = false
     private val ui = Handler(Looper.getMainLooper())
     private val tr = HashMap<String, Translator>()
     private val rec by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
@@ -58,30 +63,62 @@ class TrService : Service() {
         proj!!.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, ui)
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         addButton()
+        warmUp()
         return START_NOT_STICKY
     }
 
-    private fun addButton() {
-        btn = TextView(this).apply {
-            text = "文A"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
-            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xCC1565C0.toInt()) }
+    /** Прогрев: грузим модели заранее, чтобы первый перевод был мгновенным. */
+    private fun warmUp() {
+        val b = wm.currentWindowMetrics.bounds
+        setupCapture(b.width(), b.height())
+        val dl = listOf(TranslateLanguage.CHINESE, TranslateLanguage.ENGLISH).map { translator(it).downloadModelIfNeeded() }
+        Tasks.whenAll(dl).addOnSuccessListener {
+            ready = true
+            translator(TranslateLanguage.CHINESE).translate("你好")
+            translator(TranslateLanguage.ENGLISH).translate("hello")
         }
-        bp = WindowManager.LayoutParams(dp(56), dp(56), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        rec.process(InputImage.fromBitmap(Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888), 0))
+    }
+
+    private fun addButton() {
+        val s = dp(52)
+        btn = TextView(this).apply {
+            text = "文A"; setTextColor(Color.WHITE); textSize = 15f; gravity = Gravity.CENTER; alpha = 0.8f
+            background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xFF1565C0.toInt()); setStroke(dp(2), 0x66FFFFFF) }
+            elevation = dp(6).toFloat()
+        }
+        bp = WindowManager.LayoutParams(s, s, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT)
-        bp.gravity = Gravity.TOP or Gravity.START; bp.x = dp(8); bp.y = dp(200)
+        bp.gravity = Gravity.TOP or Gravity.START
+        bp.x = wm.currentWindowMetrics.bounds.width() - s; bp.y = wm.currentWindowMetrics.bounds.height() / 3
         var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
         btn.setOnTouchListener { _, e ->
             when (e.action) {
-                MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = bp.x; sy = bp.y; moved = false }
+                MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = bp.x; sy = bp.y; moved = false; btn.alpha = 1f }
                 MotionEvent.ACTION_MOVE -> {
-                    if (Math.abs(e.rawX - dx) > dp(8) || Math.abs(e.rawY - dy) > dp(8)) moved = true
+                    if (Math.abs(e.rawX - dx) > dp(10) || Math.abs(e.rawY - dy) > dp(10)) moved = true
                     if (moved) { bp.x = sx + (e.rawX - dx).toInt(); bp.y = sy + (e.rawY - dy).toInt(); wm.updateViewLayout(btn, bp) }
                 }
-                MotionEvent.ACTION_UP -> if (!moved) onTap()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    btn.alpha = 0.8f
+                    if (moved) snap() else if (e.action == MotionEvent.ACTION_UP) { btn.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK); onTap() }
+                }
             }
             true
         }
         wm.addView(btn, bp)
+    }
+
+    /** Прилипание к ближайшему краю. */
+    private fun snap() {
+        val b = wm.currentWindowMetrics.bounds
+        val target = if (bp.x + bp.width / 2 < b.width() / 2) 0 else b.width() - bp.width
+        bp.y = bp.y.coerceIn(0, b.height() - bp.height)
+        ValueAnimator.ofInt(bp.x, target).apply {
+            duration = 150
+            addUpdateListener { bp.x = it.animatedValue as Int; runCatching { wm.updateViewLayout(btn, bp) } }
+            start()
+        }
     }
 
     override fun onDestroy() {
@@ -105,13 +142,14 @@ class TrService : Service() {
         if (overlay != null) { clearOverlay(); return }
         if (busy) return
         busy = true
+        btn.text = "…"
         btn.visibility = View.INVISIBLE
         val b = wm.currentWindowMetrics.bounds
-        var wait = 250L
-        if (b.width() != cw || b.height() != ch) { setupCapture(b.width(), b.height()); wait = 500L }
+        var wait = 130L
+        if (b.width() != cw || b.height() != ch) { setupCapture(b.width(), b.height()); wait = 450L }
         ui.postDelayed({
             val img = last
-            if (img == null) { btn.visibility = View.VISIBLE; busy = false; toast("Нет кадра, нажми ещё раз"); return@postDelayed }
+            if (img == null) { done(); toast("Нет кадра, нажми ещё раз"); return@postDelayed }
             val p = img.planes[0]
             val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
             full.copyPixelsFromBuffer(p.buffer)
@@ -121,24 +159,39 @@ class TrService : Service() {
         }, wait)
     }
 
+    private fun done() { busy = false; btn.text = "文A"; btn.visibility = View.VISIBLE }
+
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
     private fun process(bmp: Bitmap) {
-        rec.process(InputImage.fromBitmap(bmp, 0)).addOnSuccessListener { res ->
+        // Для скорости распознаём уменьшенную копию, координаты возвращаем в полный размер.
+        val k = minOf(1f, 1600f / maxOf(bmp.width, bmp.height))
+        val small = if (k < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * k).toInt(), (bmp.height * k).toInt(), true) else bmp
+        rec.process(InputImage.fromBitmap(small, 0)).addOnSuccessListener { res ->
             val items = ArrayList<Item>()
-            for (line in res.textBlocks.flatMap { it.lines }) {
-                val box = line.boundingBox ?: continue
-                val t = line.text.trim()
+            for (blk in res.textBlocks) {
+                val rects = ArrayList<Rect>(); val sb = StringBuilder()
+                for (ln in blk.lines) {
+                    val bb = ln.boundingBox ?: continue
+                    rects.add(Rect((bb.left / k).toInt(), (bb.top / k).toInt(), (bb.right / k).toInt(), (bb.bottom / k).toInt()))
+                    val t = ln.text.trim()
+                    if (sb.isNotEmpty()) sb.append(if (t.firstOrNull()?.let { it.code > 0x2e80 } == true) "" else " ")
+                    sb.append(t)
+                }
+                val t = sb.toString()
+                if (rects.isEmpty()) continue
                 val lang = when {
                     t.any { it in '一'..'鿿' || it in '㐀'..'䶿' } -> TranslateLanguage.CHINESE
                     t.any { it in 'A'..'Z' || it in 'a'..'z' } -> TranslateLanguage.ENGLISH
                     else -> continue
                 }
-                items.add(Item(box, bg = bgColor(bmp, box), lang = lang, src = t))
+                val box = Rect(rects[0]); rects.forEach { box.union(it) }
+                val bgs = IntArray(rects.size) { bgOf(bmp, rects[it]) }
+                items.add(Item(rects, box, lang, t, bgs, fgOf(bmp, rects[0], bgs[0])))
             }
-            if (items.isEmpty()) { busy = false; toast("Текст не найден"); return@addOnSuccessListener }
+            if (items.isEmpty()) { done(); toast("Текст не найден"); return@addOnSuccessListener }
             translate(items)
-        }.addOnFailureListener { busy = false; toast("Ошибка распознавания") }
+        }.addOnFailureListener { done(); toast("Ошибка распознавания") }
     }
 
     private fun translator(l: String) = tr.getOrPut(l) {
@@ -146,22 +199,51 @@ class TrService : Service() {
     }
 
     private fun translate(items: List<Item>) {
+        fun go() {
+            val ts: List<Task<String>> = items.map { i -> translator(i.lang).translate(i.src).addOnSuccessListener { s -> i.text = s } }
+            Tasks.whenAllComplete(ts).addOnCompleteListener { show(items.filter { it.text.isNotBlank() }); done() }
+        }
+        if (ready) { go(); return }
         val dl = items.map { it.lang }.distinct().map { translator(it).downloadModelIfNeeded() }
-        Tasks.whenAll(dl).addOnFailureListener { busy = false; toast("Нет языковых моделей: открой приложение и нажми «Скачать языки»") }
-            .addOnSuccessListener {
-                val ts: List<Task<String>> = items.map { i -> translator(i.lang).translate(i.src).addOnSuccessListener { s -> i.text = s } }
-                Tasks.whenAllComplete(ts).addOnCompleteListener { show(items.filter { it.text.isNotBlank() }); busy = false }
-            }
+        Tasks.whenAll(dl).addOnFailureListener { done(); toast("Нет языковых моделей: открой приложение и нажми «Скачать языки»") }
+            .addOnSuccessListener { ready = true; go() }
     }
 
-    private fun bgColor(b: Bitmap, r: Rect): Int {
-        val xs = intArrayOf(r.left - 2, r.right + 2); val ys = intArrayOf(r.top - 2, r.bottom + 2)
-        var R = 0; var G = 0; var B = 0
-        for (x in xs) for (y in ys) {
-            val p = b.getPixel(x.coerceIn(0, b.width - 1), y.coerceIn(0, b.height - 1))
-            R += Color.red(p); G += Color.green(p); B += Color.blue(p)
+    private fun px(b: Bitmap, x: Int, y: Int) = b.getPixel(x.coerceIn(0, b.width - 1), y.coerceIn(0, b.height - 1))
+
+    private fun med(v: IntArray): Int { v.sort(); return v[v.size / 2] }
+
+    /** Цвет фона: медиана точек по периметру прямоугольника. */
+    private fun bgOf(b: Bitmap, r: Rect): Int {
+        val pts = ArrayList<Int>()
+        for (i in 0..5) {
+            val x = r.left + (r.width() * i) / 5
+            pts.add(px(b, x, r.top - 2)); pts.add(px(b, x, r.bottom + 2))
         }
-        return Color.rgb(R / 4, G / 4, B / 4)
+        for (i in 0..2) {
+            val y = r.top + (r.height() * i) / 2
+            pts.add(px(b, r.left - 2, y)); pts.add(px(b, r.right + 2, y))
+        }
+        return Color.rgb(med(IntArray(pts.size) { Color.red(pts[it]) }), med(IntArray(pts.size) { Color.green(pts[it]) }), med(IntArray(pts.size) { Color.blue(pts[it]) }))
+    }
+
+    private fun dist(a: Int, b: Int) = Math.abs(Color.red(a) - Color.red(b)) + Math.abs(Color.green(a) - Color.green(b)) + Math.abs(Color.blue(a) - Color.blue(b))
+
+    /** Цвет текста: среднее самых отличающихся от фона точек внутри строки. */
+    private fun fgOf(b: Bitmap, r: Rect, bg: Int): Int {
+        val pts = ArrayList<Int>()
+        for (i in 0 until 24) for (j in 0 until 6) pts.add(px(b, r.left + r.width() * i / 23, r.top + r.height() * (j + 1) / 7))
+        pts.sortByDescending { dist(it, bg) }
+        val top = pts.take(6)
+        if (dist(top[0], bg) < 80) return contrastOf(bg)
+        return Color.rgb(top.sumOf { Color.red(it) } / top.size, top.sumOf { Color.green(it) } / top.size, top.sumOf { Color.blue(it) } / top.size)
+    }
+
+    private fun contrastOf(bg: Int) = if (Color.luminance(bg) > 0.4f) Color.BLACK else Color.WHITE
+
+    private fun ratio(a: Int, b: Int): Float {
+        val l1 = Color.luminance(a) + 0.05f; val l2 = Color.luminance(b) + 0.05f
+        return maxOf(l1, l2) / minOf(l1, l2)
     }
 
     private fun show(items: List<Item>) {
@@ -169,30 +251,41 @@ class TrService : Service() {
             val fill = Paint(); val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
             override fun onDraw(c: Canvas) {
                 for (it in items) {
-                    val r = it.r; val w = r.width().toFloat().coerceAtLeast(1f)
-                    fill.color = it.bg
-                    tp.color = if (Color.luminance(it.bg) > 0.5f) Color.BLACK else Color.WHITE
-                    var size = r.height() * 0.8f
-                    tp.textSize = size
-                    while (tp.measureText(it.text) > w && size > r.height() * 0.45f) { size *= 0.93f; tp.textSize = size }
-                    if (tp.measureText(it.text) <= w) {
-                        c.drawRect(r.left - 2f, r.top - 2f, r.right + 2f, r.bottom + 2f, fill)
-                        c.drawText(it.text, r.left.toFloat(), r.top + (r.height() - (tp.descent() + tp.ascent())) / 2f, tp)
-                    } else {
-                        val sl = StaticLayout.Builder.obtain(it.text, 0, it.text.length, tp, w.toInt()).build()
-                        c.drawRect(r.left - 2f, r.top - 2f, r.right + 2f, maxOf(r.bottom, r.top + sl.height) + 2f, fill)
-                        c.save(); c.translate(r.left.toFloat(), r.top.toFloat()); sl.draw(c); c.restore()
+                    // 1) стираем только исходный текст: каждую строку своим фоном
+                    for (k in it.lines.indices) { fill.color = it.bgs[k]; val r = it.lines[k]; c.drawRect(r.left - 1f, r.top - 1f, r.right + 1f, r.bottom + 1f, fill) }
+                    val bg = it.bgs[0]
+                    tp.color = if (ratio(it.fg, bg) >= 3.5f) it.fg else contrastOf(bg)
+                    val w = it.box.width().coerceAtLeast(8)
+                    val lineH = it.lines.map { r -> r.height() }.average().toFloat()
+                    val minS = maxOf(lineH * 0.55f, dp(9).toFloat())
+                    var size = lineH * 0.85f
+                    var sl: StaticLayout
+                    while (true) {
+                        tp.textSize = size
+                        sl = StaticLayout.Builder.obtain(it.text, 0, it.text.length, tp, w).setLineSpacing(0f, 0.95f).build()
+                        if ((sl.height <= it.box.height() + 2 && sl.lineCount <= maxOf(1, it.lines.size)) || size <= minS) break
+                        size *= 0.93f
                     }
+                    if (sl.height > it.box.height()) { fill.color = bg; c.drawRect(it.box.left - 1f, it.box.bottom.toFloat(), it.box.right + 1f, it.box.top + sl.height + 1f, fill) }
+                    c.save(); c.translate(it.box.left.toFloat(), it.box.top.toFloat() + maxOf(0f, (it.box.height() - sl.height) / 2f)); sl.draw(c); c.restore()
                 }
             }
+            override fun dispatchKeyEvent(e: KeyEvent): Boolean {
+                if (e.keyCode == KeyEvent.KEYCODE_BACK) { if (e.action == KeyEvent.ACTION_UP) clearOverlay(); return true }
+                return super.dispatchKeyEvent(e)
+            }
+            override fun onWindowFocusChanged(has: Boolean) {
+                if (!has && SystemClock.uptimeMillis() - shownAt > 400) post { clearOverlay() }
+            }
         }
+        v.isFocusable = true; v.isFocusableInTouchMode = true
         v.setOnClickListener { clearOverlay() }
         val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT)
         lp.gravity = Gravity.TOP or Gravity.START
-        clearOverlay(); overlay = v; wm.addView(v, lp)
+        clearOverlay(); overlay = v; shownAt = SystemClock.uptimeMillis(); wm.addView(v, lp); v.requestFocus()
         wm.removeView(btn); wm.addView(btn, bp)
     }
 }
