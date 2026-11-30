@@ -69,8 +69,6 @@ class TrService : Service() {
 
     /** Прогрев: грузим модели заранее, чтобы первый перевод был мгновенным. */
     private fun warmUp() {
-        val b = wm.currentWindowMetrics.bounds
-        setupCapture(b.width(), b.height())
         val dl = listOf(TranslateLanguage.CHINESE, TranslateLanguage.ENGLISH).map { translator(it).downloadModelIfNeeded() }
         Tasks.whenAll(dl).addOnSuccessListener {
             ready = true
@@ -123,19 +121,28 @@ class TrService : Service() {
 
     override fun onDestroy() {
         runCatching { wm.removeView(btn) }; clearOverlay()
-        last?.close(); vd?.release(); reader?.close(); proj?.stop()
+        stopCapture(); vd?.release(); proj?.stop()
         super.onDestroy()
     }
 
     private fun clearOverlay() { overlay?.let { runCatching { wm.removeView(it) } }; overlay = null }
 
-    private fun setupCapture(w: Int, h: Int) {
-        last?.close(); last = null; vd?.release(); reader?.close()
+    /** Запись включаем только на момент нажатия: в простое кадры не копируются, расход ~0. */
+    private fun startCapture(w: Int, h: Int) {
         val dpi = resources.displayMetrics.densityDpi
         val rd = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
         rd.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.let { n -> last?.close(); last = n } }, ui)
-        reader = rd; cw = w; ch = h
-        vd = proj!!.createVirtualDisplay("tr", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, null)
+        reader = rd
+        val d = vd
+        if (d == null) vd = proj!!.createVirtualDisplay("tr", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, null)
+        else { if (w != cw || h != ch) d.resize(w, h, dpi); d.surface = rd.surface }
+        cw = w; ch = h
+    }
+
+    private fun stopCapture() {
+        vd?.surface = null
+        last?.close(); last = null
+        reader?.close(); reader = null
     }
 
     private fun onTap() {
@@ -145,18 +152,24 @@ class TrService : Service() {
         btn.text = "…"
         btn.visibility = View.INVISIBLE
         val b = wm.currentWindowMetrics.bounds
-        var wait = 130L
-        if (b.width() != cw || b.height() != ch) { setupCapture(b.width(), b.height()); wait = 450L }
-        ui.postDelayed({
+        startCapture(b.width(), b.height())
+        val t0 = SystemClock.uptimeMillis()
+        fun grab() {
             val img = last
-            if (img == null) { done(); toast("Нет кадра, нажми ещё раз"); return@postDelayed }
+            val age = SystemClock.uptimeMillis() - t0
+            if (img == null || age < 130) {
+                if (age > 1500) { stopCapture(); done(); toast("Нет кадра, нажми ещё раз"); return }
+                ui.postDelayed({ grab() }, 25); return
+            }
             val p = img.planes[0]
             val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
             full.copyPixelsFromBuffer(p.buffer)
             val bmp = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
+            stopCapture()
             btn.visibility = View.VISIBLE
             process(bmp)
-        }, wait)
+        }
+        ui.postDelayed({ grab() }, 100)
     }
 
     private fun done() { busy = false; btn.text = "文A"; btn.visibility = View.VISIBLE }
