@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Экран → RU</string>
+    <string name="svc_desc">Плавающая кнопка: перевод всего экрана на русский</string>
+</resources>
