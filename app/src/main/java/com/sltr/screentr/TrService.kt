@@ -157,7 +157,7 @@ class TrService : Service() {
         fun grab() {
             val img = last
             val age = SystemClock.uptimeMillis() - t0
-            if (img == null || age < 130) {
+            if (img == null || age < 50) {
                 if (age > 1500) { stopCapture(); done(); toast("Нет кадра, нажми ещё раз"); return }
                 ui.postDelayed({ grab() }, 25); return
             }
@@ -169,7 +169,7 @@ class TrService : Service() {
             btn.visibility = View.VISIBLE
             process(bmp)
         }
-        ui.postDelayed({ grab() }, 100)
+        ui.postDelayed({ grab() }, 30)
     }
 
     private fun done() { busy = false; btn.text = "文A"; btn.visibility = View.VISIBLE }
@@ -178,7 +178,7 @@ class TrService : Service() {
 
     private fun process(bmp: Bitmap) {
         // Для скорости распознаём уменьшенную копию, координаты возвращаем в полный размер.
-        val k = minOf(1f, 1600f / maxOf(bmp.width, bmp.height))
+        val k = minOf(1f, 1100f / maxOf(bmp.width, bmp.height))
         val small = if (k < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * k).toInt(), (bmp.height * k).toInt(), true) else bmp
         rec.process(InputImage.fromBitmap(small, 0)).addOnSuccessListener { res ->
             val items = ArrayList<Item>()
@@ -203,7 +203,7 @@ class TrService : Service() {
                 items.add(Item(rects, box, lang, t, bgs, fgOf(bmp, rects[0], bgs[0])))
             }
             if (items.isEmpty()) { done(); toast("Текст не найден"); return@addOnSuccessListener }
-            translate(items)
+            show(items); translate(items)
         }.addOnFailureListener { done(); toast("Ошибка распознавания") }
     }
 
@@ -213,8 +213,8 @@ class TrService : Service() {
 
     private fun translate(items: List<Item>) {
         fun go() {
-            val ts: List<Task<String>> = items.map { i -> translator(i.lang).translate(i.src).addOnSuccessListener { s -> i.text = s } }
-            Tasks.whenAllComplete(ts).addOnCompleteListener { show(items.filter { it.text.isNotBlank() }); done() }
+            val ts: List<Task<String>> = items.map { i -> translator(i.lang).translate(i.src).addOnSuccessListener { s -> i.text = s; overlay?.invalidate() } }
+            Tasks.whenAllComplete(ts).addOnCompleteListener { done() }
         }
         if (ready) { go(); return }
         val dl = items.map { it.lang }.distinct().map { translator(it).downloadModelIfNeeded() }
@@ -262,25 +262,32 @@ class TrService : Service() {
     private fun show(items: List<Item>) {
         val v = object : View(this) {
             val fill = Paint(); val tp = TextPaint(Paint.ANTI_ALIAS_FLAG)
+            val halo = TextPaint(Paint.ANTI_ALIAS_FLAG)
             override fun onDraw(c: Canvas) {
+                val sw = width
                 for (it in items) {
+                    if (it.text.isBlank()) continue
                     // 1) стираем только исходный текст: каждую строку своим фоном
                     for (k in it.lines.indices) { fill.color = it.bgs[k]; val r = it.lines[k]; c.drawRect(r.left - 1f, r.top - 1f, r.right + 1f, r.bottom + 1f, fill) }
                     val bg = it.bgs[0]
                     tp.color = if (ratio(it.fg, bg) >= 3.5f) it.fg else contrastOf(bg)
-                    val w = it.box.width().coerceAtLeast(8)
+                    val bw = it.box.width().coerceAtLeast(8)
+                    val w = maxOf(bw, minOf((bw * 1.5f).toInt(), sw - it.box.left - 8))
                     val lineH = it.lines.map { r -> r.height() }.average().toFloat()
-                    val minS = maxOf(lineH * 0.55f, dp(9).toFloat())
-                    var size = lineH * 0.85f
+                    val minS = maxOf(lineH * 0.9f, dp(11).toFloat())
+                    var size = lineH * 1.7f
                     var sl: StaticLayout
                     while (true) {
                         tp.textSize = size
                         sl = StaticLayout.Builder.obtain(it.text, 0, it.text.length, tp, w).setLineSpacing(0f, 0.95f).build()
-                        if ((sl.height <= it.box.height() + 2 && sl.lineCount <= maxOf(1, it.lines.size)) || size <= minS) break
+                        if ((sl.height <= it.box.height() * 2.2f && sl.lineCount <= it.lines.size * 2 + 1) || size <= minS) break
                         size *= 0.93f
                     }
-                    if (sl.height > it.box.height()) { fill.color = bg; c.drawRect(it.box.left - 1f, it.box.bottom.toFloat(), it.box.right + 1f, it.box.top + sl.height + 1f, fill) }
-                    c.save(); c.translate(it.box.left.toFloat(), it.box.top.toFloat() + maxOf(0f, (it.box.height() - sl.height) / 2f)); sl.draw(c); c.restore()
+                    // текст по центру исходного места, не выходит за экран
+                    val top = (it.box.centerY() - sl.height / 2f).coerceIn(0f, maxOf(0f, height - sl.height.toFloat()))
+                    halo.set(tp); halo.style = Paint.Style.STROKE; halo.strokeWidth = dp(3).toFloat(); halo.strokeJoin = Paint.Join.ROUND; halo.color = bg
+                    val hl = StaticLayout.Builder.obtain(it.text, 0, it.text.length, halo, w).setLineSpacing(0f, 0.95f).build()
+                    c.save(); c.translate(it.box.left.toFloat(), top); hl.draw(c); sl.draw(c); c.restore()
                 }
             }
             override fun dispatchKeyEvent(e: KeyEvent): Boolean {
