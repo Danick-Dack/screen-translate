@@ -1,13 +1,20 @@
 package com.sltr.screentr
 
-import android.accessibilityservice.AccessibilityService
+import android.app.*
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.graphics.*
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.Image
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.*
 import android.text.*
 import android.view.*
-import android.view.accessibility.AccessibilityEvent
 import android.widget.TextView
 import android.widget.Toast
 import com.google.android.gms.tasks.Task
@@ -19,7 +26,7 @@ import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 
 class Item(val r: Rect, var text: String = "", val bg: Int, val lang: String, val src: String)
 
-class TrService : AccessibilityService() {
+class TrService : Service() {
     private lateinit var wm: WindowManager
     private lateinit var btn: TextView
     private lateinit var bp: WindowManager.LayoutParams
@@ -29,18 +36,37 @@ class TrService : AccessibilityService() {
     private val tr = HashMap<String, Translator>()
     private val rec by lazy { TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build()) }
 
-    override fun onAccessibilityEvent(e: AccessibilityEvent?) {}
-    override fun onInterrupt() {}
+    private var proj: MediaProjection? = null
+    private var vd: VirtualDisplay? = null
+    private var reader: ImageReader? = null
+    private var last: Image? = null
+    private var cw = 0; private var ch = 0
+
+    override fun onBind(i: Intent?): IBinder? = null
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
-    override fun onServiceConnected() {
+    override fun onStartCommand(i: Intent?, f: Int, id: Int): Int {
+        if (i == null || proj != null) return START_NOT_STICKY
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.createNotificationChannel(NotificationChannel("t", "Перевод", NotificationManager.IMPORTANCE_LOW))
+        val n = Notification.Builder(this, "t").setContentTitle("Перевод экрана работает").setSmallIcon(android.R.drawable.ic_menu_search).build()
+        startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val data = if (Build.VERSION.SDK_INT >= 33) i.getParcelableExtra("data", Intent::class.java) else @Suppress("DEPRECATION") i.getParcelableExtra("data")
+        proj = mpm.getMediaProjection(i.getIntExtra("code", Activity.RESULT_OK), data!!)
+        proj!!.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, ui)
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        addButton()
+        return START_NOT_STICKY
+    }
+
+    private fun addButton() {
         btn = TextView(this).apply {
             text = "文A"; setTextColor(Color.WHITE); textSize = 16f; gravity = Gravity.CENTER
             background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0xCC1565C0.toInt()) }
         }
-        bp = WindowManager.LayoutParams(dp(56), dp(56), WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+        bp = WindowManager.LayoutParams(dp(56), dp(56), WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT)
         bp.gravity = Gravity.TOP or Gravity.START; bp.x = dp(8); bp.y = dp(200)
         var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
@@ -58,26 +84,41 @@ class TrService : AccessibilityService() {
         wm.addView(btn, bp)
     }
 
-    override fun onDestroy() { runCatching { wm.removeView(btn) }; clearOverlay(); super.onDestroy() }
+    override fun onDestroy() {
+        runCatching { wm.removeView(btn) }; clearOverlay()
+        last?.close(); vd?.release(); reader?.close(); proj?.stop()
+        super.onDestroy()
+    }
 
     private fun clearOverlay() { overlay?.let { runCatching { wm.removeView(it) } }; overlay = null }
+
+    private fun setupCapture(w: Int, h: Int) {
+        last?.close(); last = null; vd?.release(); reader?.close()
+        val dpi = resources.displayMetrics.densityDpi
+        val rd = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3)
+        rd.setOnImageAvailableListener({ r -> r.acquireLatestImage()?.let { n -> last?.close(); last = n } }, ui)
+        reader = rd; cw = w; ch = h
+        vd = proj!!.createVirtualDisplay("tr", w, h, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, null)
+    }
 
     private fun onTap() {
         if (overlay != null) { clearOverlay(); return }
         if (busy) return
         busy = true
         btn.visibility = View.INVISIBLE
+        val b = wm.currentWindowMetrics.bounds
+        var wait = 250L
+        if (b.width() != cw || b.height() != ch) { setupCapture(b.width(), b.height()); wait = 500L }
         ui.postDelayed({
-            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
-                override fun onSuccess(r: ScreenshotResult) {
-                    val bmp = Bitmap.wrapHardwareBuffer(r.hardwareBuffer, r.colorSpace)!!.copy(Bitmap.Config.ARGB_8888, false)
-                    r.hardwareBuffer.close()
-                    btn.visibility = View.VISIBLE
-                    process(bmp)
-                }
-                override fun onFailure(c: Int) { btn.visibility = View.VISIBLE; busy = false; toast("Не удалось сделать снимок ($c)") }
-            })
-        }, 80)
+            val img = last
+            if (img == null) { btn.visibility = View.VISIBLE; busy = false; toast("Нет кадра, нажми ещё раз"); return@postDelayed }
+            val p = img.planes[0]
+            val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, img.height, Bitmap.Config.ARGB_8888)
+            full.copyPixelsFromBuffer(p.buffer)
+            val bmp = Bitmap.createBitmap(full, 0, 0, img.width, img.height)
+            btn.visibility = View.VISIBLE
+            process(bmp)
+        }, wait)
     }
 
     private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
@@ -147,7 +188,7 @@ class TrService : AccessibilityService() {
         }
         v.setOnClickListener { clearOverlay() }
         val lp = WindowManager.LayoutParams(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT)
         lp.gravity = Gravity.TOP or Gravity.START

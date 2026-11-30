@@ -1,7 +1,11 @@
 package com.sltr.screentr
 
+import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Bundle
 import android.provider.Settings
 import android.view.Gravity
@@ -16,7 +20,7 @@ class MainActivity : Activity() {
         val l = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; setPadding(48, 48, 48, 48) }
         l.addView(TextView(this).apply {
             textSize = 18f
-            text = "1) «Скачать языки» (один раз, нужен интернет).\n2) «Включить кнопку» → Установленные приложения → Экран → RU → включить.\n3) Плавающая кнопка 文A появится везде. Нажал — экран переведён. Нажал снова — убрать."
+            text = "1) «Скачать языки» (один раз, нужен интернет).\n2) «Запустить кнопку»: разреши «Поверх других окон», потом «Начать» в окне записи экрана.\n3) Кнопка 文A появится везде. Нажал — экран переведён. Нажал снова — убрать."
         })
         l.addView(Button(this).apply {
             text = "Скачать языки"
@@ -30,9 +34,28 @@ class MainActivity : Activity() {
             }
         })
         l.addView(Button(this).apply {
-            text = "Включить кнопку"
-            setOnClickListener { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
+            text = "Запустить кнопку"
+            setOnClickListener {
+                if (!Settings.canDrawOverlays(this@MainActivity)) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                    return@setOnClickListener
+                }
+                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                val m = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                startActivityForResult(m.createScreenCaptureIntent(), 7)
+            }
+        })
+        l.addView(Button(this).apply {
+            text = "Остановить"
+            setOnClickListener { stopService(Intent(this@MainActivity, TrService::class.java)) }
         })
         setContentView(l)
+    }
+
+    override fun onActivityResult(req: Int, res: Int, data: Intent?) {
+        if (req == 7 && res == RESULT_OK && data != null) {
+            startForegroundService(Intent(this, TrService::class.java).putExtra("code", res).putExtra("data", data))
+            moveTaskToBack(true)
+        }
     }
 }
